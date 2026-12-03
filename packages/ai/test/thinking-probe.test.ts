@@ -207,6 +207,25 @@ describe("unknown-model thinking negotiation", () => {
 		expect(nested(nested(sent, "generationConfig"), "thinkingConfig")).toMatchObject({ thinkingBudget: 8192 });
 	});
 
+	it("persists accepted tiers of a 5xx-hit ladder briefly and dispatches from the partial cache", async () => {
+		await using temp = await TempDir.create("@thinking-probe-");
+		const test = probe(temp, body =>
+			body.reasoning_effort === "medium" ? transientFailure() : chatSuccess(),
+		);
+		expect((await test.run(Effort.High)).stopReason).toBe("stop");
+		const saved = test.saved();
+		expect(saved?.format).toBe("openai");
+		expect(saved?.partial).toBe(true);
+		// The inconclusive medium tier is not persisted as an accepted effort;
+		// every tier that succeeded is cached as partial evidence.
+		expect(saved?.efforts).toEqual(THINKING_EFFORTS.filter(effort => effort !== Effort.Medium));
+		const probeCount = test.requests.length;
+		// A later turn dispatches from the partial cache without re-probing.
+		expect((await test.run(Effort.Max)).stopReason).toBe("stop");
+		expect(test.requests).toHaveLength(probeCount + 1);
+		expect(test.sent().reasoning_effort).toBe("max");
+	});
+
 	it("does not save a rate-limit failure as lack of thinking support", async () => {
 		await using temp = await TempDir.create("@thinking-probe-");
 		let calls = 0;
