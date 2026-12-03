@@ -11,10 +11,19 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { IpcConnection, spawnBreakaway } from "@oh-my-pi/pi-natives";
-import { isEexist, isEnoent, isPidAlive, logger, postmortem, toError } from "@oh-my-pi/pi-utils";
+import { isEexist, isEnoent, isPidAlive, isRecord, logger, postmortem, toError } from "@oh-my-pi/pi-utils";
+import { isSameProcess, processStartTime } from "./children";
 import { resolveCliEntryCmd, resolveWorkerSpawnCmd, workerEnvFromParent } from "../subprocess/worker-client";
 import { daemonBuildId } from "./build";
-import { canonicalProjectDir, daemonDir, daemonEndpoint, daemonTcpAddress, daemonTokenPath } from "./paths";
+import {
+	canonicalProjectDir,
+	daemonDir,
+	daemonEndpoint,
+	daemonHandoverPath,
+	daemonSpawnClaimPath,
+	daemonTcpAddress,
+	daemonTokenPath,
+} from "./paths";
 import {
 	compareDaemonBuilds,
 	DAEMON_DIR_ENV,
@@ -207,6 +216,125 @@ function spawnDaemon(): void {
 
 function abortError(op: DaemonOp["op"]): Error {
 	return new Error(`Daemon ${op} request aborted`);
+}
+
+/** A launch claim (`spawn-claim.json`): the client process that spawned a daemon candidate. */
+interface SpawnClaim {
+	pid: number;
+	startedAt?: number;
+	at: number;
+}
+
+/**
+ * Read the shared spawn claim; undefined when absent or unreadable. A torn or
+ * foreign file holds no claim; the next spawn overwrites it.
+ */
+async function readSpawnClaim(): Promise<SpawnClaim | undefined> {
+	try {
+		const value: unknown = JSON.parse(await fs.readFile(daemonSpawnClaimPath(), "utf8"));
+		if (isRecord(value) && typeof value.pid === "number" && typeof value.at === "number") {
+			return {
+				pid: value.pid,
+				startedAt: typeof value.startedAt === "number" ? value.startedAt : undefined,
+				at: value.at,
+			};
+		}
+	} catch (error) {
+		if (!isEnoent(error)) logger.debug("Unreadable daemon spawn claim", { error: toError(error).message });
+	}
+	return undefined;
+}
+
+/**
+ * Whether another live client claimed a launch recently enough that this
+ * client should wait for its candidate instead of spawning its own. A claim
+ * by a dead process is stale and this client may take over. Like the server's
+ * handover check, the recorded pid must still be the same process (its start
+ * time matches), so a reused pid does not count as a live launcher.
+ */
+async function isSpawnClaimed(): Promise<boolean> {
+	const claim = await readSpawnClaim();
+	return (
+		claim !== undefined &&
+		claim.pid !== process.pid &&
+		isSameProcess(claim.pid, claim.startedAt) &&
+		Date.now() - claim.at < RESPAWN_MS
+	);
+}
+
+/**
+ * Take the launch claim atomically: true when this client may spawn, false
+ * when another client holds it. The payload is published with `link()`, which
+ * fails when the claim already exists, so concurrent clients cannot both read
+ * a missing claim and both reach `spawnDaemon()`; a stale claim (dead or
+ * reused pid, expired, or this process's own earlier claim) is taken over by
+ * whoever's relink lands.
+ */
+export async function tryClaimSpawn(self?: { pid: number; startedAt?: number }): Promise<boolean> {
+	const launcher = self ?? { pid: process.pid, startedAt: processStartTime(process.pid) };
+	const claimPath = daemonSpawnClaimPath();
+	const payload = JSON.stringify({
+		pid: launcher.pid,
+		startedAt: launcher.startedAt,
+		at: Date.now(),
+	} satisfies SpawnClaim);
+	for (let attempt = 0; attempt < 4; attempt++) {
+		// Publish through a complete temp file: the claim is either absent or whole.
+		const temp = path.join(
+			path.dirname(claimPath),
+			`.spawn-claim-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+		);
+		await fs.writeFile(temp, payload);
+		try {
+			await fs.link(temp, claimPath);
+			return true;
+		} catch (error) {
+			if (!isEexist(error)) {
+				// Cannot coordinate at all; spawn anyway, the daemon lock still picks a winner.
+				logger.debug("Could not record the daemon spawn claim", { error: toError(error).message });
+				return true;
+			}
+			// Someone holds the claim file; take it over only when it is not a live claim
+			// by another launcher. An earlier claim by this very process is our own.
+			const claim = await readSpawnClaim();
+			if (
+				claim !== undefined &&
+				claim.pid !== launcher.pid &&
+				isSameProcess(claim.pid, claim.startedAt) &&
+				Date.now() - claim.at < RESPAWN_MS
+			) {
+				return false;
+			}
+			await fs.rm(claimPath, { force: true });
+		} finally {
+			await fs.rm(temp, { force: true });
+		}
+	}
+	return false;
+}
+
+/**
+ * Whether a daemon is re-exec'ing in place: a fresh handover record names a
+ * live successor pid. While that holds, clients wait for the same process to
+ * listen again instead of launching candidates that lose the lock (issue #21595).
+ */
+async function isReexecHandover(): Promise<boolean> {
+	try {
+		const value: unknown = JSON.parse(await fs.readFile(daemonHandoverPath(), "utf8"));
+		if (isRecord(value) && typeof value.pid === "number" && typeof value.at === "number") {
+			// Matches the daemon's own handover max age (server.ts); the successor keeps the pid.
+			// Matches the daemon's own handover check (server.ts): the recorded pid must
+			// still be the same process (its start time matches), so a reused pid does
+			// not hold clients back until the record expires.
+			return (
+				Date.now() - value.at < 60_000 &&
+				isSameProcess(value.pid, typeof value.startedAt === "number" ? value.startedAt : undefined)
+			);
+		}
+	} catch (error) {
+		if (!isEnoent(error)) logger.debug("Unreadable daemon handover record", { error: toError(error).message });
+	}
+	return false;
 }
 
 /** Settle with `promise`, or reject with the abort error of `op` as soon as `signal` fires. */
@@ -712,8 +840,16 @@ class DaemonConnection implements DaemonClient {
 					if (failure && failure.address === daemonAddress() && Date.now() < startRetryAt(failure)) {
 						throw startBackoffError(failure);
 					}
-					spawnDaemon();
-					spawnedAt = Date.now();
+					// A daemon re-exec'ing in place will listen again on the same pid; spawning
+					// now only adds candidates that lose its lock (issue #21595).
+					if (await isReexecHandover()) {
+						lastError ??= new DaemonTransientError("The omp daemon is re-executing");
+					} else if (await isSpawnClaimed()) {
+						// Another live client just launched a candidate; converge on it.
+					} else if (await tryClaimSpawn()) {
+						spawnDaemon();
+						spawnedAt = Date.now();
+					}
 				}
 			}
 			if (conn) {

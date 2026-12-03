@@ -22,6 +22,7 @@
 
 ### Fixed
 
+- Fixed concurrent daemon clients each launching a candidate on cold start or after a crash: the shared spawn claim is now taken atomically, launch claims and handover records check the recorded process identity instead of a bare pid, and the handover record is published before the daemon's listener closes so a failed dial no longer launches a candidate during a re-exec ([#21595](https://github.com/can1357/oh-my-pi/issues/21595))
 - Fixed todo "Task not found" errors to explain tasks are named by exact text and list open task labels ([#20822](https://github.com/can1357/oh-my-pi/issues/20822))
 - Fixed omp crashing on startup on Windows when a junction-linked plugin is refused (e.g. inside Tern or over SSH); the plugin is now skipped with a warning ([#14315](https://github.com/can1357/oh-my-pi/issues/14315))
 - Fixed Cursor sessions growing by megabytes per turn: server records are stored once in the session blob store ([#15816](https://github.com/can1357/oh-my-pi/issues/15816))

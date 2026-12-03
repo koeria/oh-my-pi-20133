@@ -438,7 +438,6 @@ class Daemon {
 		clearTimeout(this.#idleTimer);
 		this.#idleTimer = undefined;
 		await this.#units.prepareReexec();
-		await this.#closeTransport();
 		const [command, ...rest] = hello.client.exe;
 		const application = Bun.which(command) ?? command;
 		const env: Record<string, string> = {};
@@ -448,10 +447,13 @@ class Daemon {
 		}
 		env[DAEMON_RESUME_ENV] = "1";
 		// The lock cannot cross the exec; a daemon that wins it in the gap sees this record and steps aside.
+		// Written before the listener closes: a client dialing the closing listener must already
+		// see the handover and wait out the re-exec instead of launching a candidate.
 		await Bun.write(
 			daemonHandoverPath(),
 			JSON.stringify({ pid: process.pid, startedAt: processStartTime(process.pid), at: Date.now() }),
 		);
+		await this.#closeTransport();
 		// Output read from here on would have no log to land in: leave it in the pipes for the successor.
 		await this.#units.pauseOutput();
 		// Last await.
@@ -468,6 +470,8 @@ class Daemon {
 			logger.error("Daemon re-exec failed; resuming service", { application, error: errorMessage(error) });
 			// Idempotent; still held when the store failed to close.
 			this.#lock.release();
+			// The stale handover record would keep clients waiting out a re-exec that never happened.
+			await fs.rm(daemonHandoverPath(), { force: true });
 			await this.#resumeAfterFailedExec();
 		}
 	}

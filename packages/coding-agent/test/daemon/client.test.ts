@@ -5,8 +5,9 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { procmgr } from "@oh-my-pi/pi-utils";
-import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
-import { daemonStartFailurePath, daemonTokenPath } from "../../src/daemon/paths";
+import { closeDaemonClient, daemonClient, probeDaemon, tryClaimSpawn } from "../../src/daemon/client";
+import { processStartTime } from "../../src/daemon/children";
+import { daemonStartFailurePath, daemonSpawnClaimPath, daemonTokenPath } from "../../src/daemon/paths";
 import { DAEMON_TCP_ENV, type DaemonCompletionEvent, GLOBAL_SCOPE, type ProcSpec } from "../../src/daemon/protocol";
 import { daemonLockHeld, IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
 
@@ -270,6 +271,73 @@ describe("daemon client", () => {
 			expect(received).toBe("first line\nsecond line\n");
 		} finally {
 			tunnel.close();
+		}
+	});
+});
+
+describe("daemon spawn claim", () => {
+	/** A live stand-in launcher process (counting launches needs real live pids). */
+	function liveLauncher(): { pid: number; startedAt?: number; kill: () => Promise<void> } {
+		const child = Bun.spawn([process.execPath, "-e", "setTimeout(() => {}, 60_000)"], {
+			stdin: "ignore",
+			stdout: "ignore",
+			stderr: "ignore",
+		});
+		return {
+			pid: child.pid,
+			startedAt: processStartTime(child.pid),
+			kill: async () => {
+				child.kill("SIGKILL");
+				await child.exited;
+			},
+		};
+	}
+
+	afterEach(async () => {
+		await fs.rm(daemonSpawnClaimPath(), { force: true });
+	});
+
+	it("one of many concurrent claims wins: the losers never reach spawnDaemon()", async () => {
+		const launchers = Array.from({ length: 4 }, () => liveLauncher());
+		try {
+			const claims = launchers.map(launcher => tryClaimSpawn({ pid: launcher.pid, startedAt: launcher.startedAt }));
+			const results = await Promise.all(claims);
+			// Count who won: exactly one claim, so exactly one candidate gets launched.
+			expect(results.filter(won => won)).toHaveLength(1);
+		} finally {
+			for (const launcher of launchers) await launcher.kill();
+		}
+	});
+
+	it("a live claim from another launcher blocks; once it dies the claim is taken over", async () => {
+		const first = liveLauncher();
+		const second = liveLauncher();
+		try {
+			expect(await tryClaimSpawn({ pid: first.pid, startedAt: first.startedAt })).toBe(true);
+			expect(await tryClaimSpawn({ pid: second.pid, startedAt: second.startedAt })).toBe(false);
+			await first.kill();
+			expect(await tryClaimSpawn({ pid: second.pid, startedAt: second.startedAt })).toBe(true);
+		} finally {
+			await second.kill();
+		}
+	});
+
+	it("a reused pid does not count as the live launcher, so the claim is taken over", async () => {
+		const live = liveLauncher();
+		try {
+			// Same pid as a live process, but a start time that cannot be its own: pid reuse.
+			const reused = { pid: live.pid, startedAt: (live.startedAt ?? Date.now()) - 60_000 };
+			expect(await tryClaimSpawn(reused)).toBe(true);
+			const liveClaim = await tryClaimSpawn({ pid: live.pid, startedAt: live.startedAt });
+			expect(liveClaim).toBe(true);
+			const blocked = liveLauncher();
+			try {
+				expect(await tryClaimSpawn({ pid: blocked.pid, startedAt: blocked.startedAt })).toBe(false);
+			} finally {
+				await blocked.kill();
+			}
+		} finally {
+			await live.kill();
 		}
 	});
 });
