@@ -48,6 +48,7 @@
 //! in the pipe as it is written. A closed engine fd is [`Fd::Closed`].
 
 use std::{
+	ffi::OsString,
 	fmt, io,
 	io::SeekFrom,
 	sync::{Arc, LazyLock, atomic::AtomicBool},
@@ -256,10 +257,7 @@ pub(crate) fn invocation(
 	umask: u32,
 	config: &ToolConfig,
 ) -> Invocation {
-	let argv = argv
-		.iter()
-		.map(|arg| arg.to_str_lossy().into_owned())
-		.collect();
+	let argv = argv.iter().map(|arg| bytes_os(arg.as_bytes())).collect();
 	// Files the extra creates get the shell's `umask`, not the process's.
 	let fs = config.filesystem().with_creation_mask(Some(umask));
 	let mut invocation = Invocation::new(argv, cwd.to_path_lossy().into_owned(), fs);
@@ -277,6 +275,22 @@ pub(crate) fn invocation(
 	invocation.reported_error = config.reported_error.get();
 	invocation.speech = config.speech.get();
 	invocation
+}
+
+/// `bytes` as an operand of an extra: the platform's own bytes on Unix, so
+/// non-UTF-8 file names survive; lossy only where the platform's strings
+/// cannot hold them (Windows strings are UTF-16).
+fn bytes_os(bytes: &[u8]) -> OsString {
+	#[cfg(unix)]
+	{
+		use std::os::unix::ffi::OsStringExt as _;
+		OsString::from_vec(bytes.to_vec())
+	}
+	#[cfg(not(unix))]
+	{
+		let _ = bytes;
+		String::from_utf8_lossy(bytes).into_owned().into()
+	}
 }
 
 /// The descriptor an extra gets for the engine fd object `fd`, as its

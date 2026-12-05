@@ -85,7 +85,7 @@ impl Sandbox {
 			output.try_clone().expect("stdout"),
 			error.try_clone().expect("stderr"),
 		);
-		let argv = std::iter::once("direnv").chain(args.iter().copied()).map(str::to_owned).collect();
+		let argv = std::iter::once("direnv").chain(args.iter().copied()).map(std::ffi::OsString::from).collect();
 		let mut invocation = Invocation::new(argv, cwd, omp_vfs::Fs::native());
 		invocation.env = env;
 		invocation.stdio = [

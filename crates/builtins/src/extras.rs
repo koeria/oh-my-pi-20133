@@ -319,7 +319,7 @@ mod tests {
 		let (stdout_reader, stdout_writer) = std::io::pipe().expect("stdout pipe");
 		let (stderr_reader, stderr_writer) = std::io::pipe().expect("stderr pipe");
 		let mut invocation = Invocation::new(
-			argv.iter().map(ToString::to_string).collect(),
+			argv.iter().map(std::ffi::OsString::from).collect(),
 			std::env::current_dir().expect("current dir"),
 			omp_vfs::Fs::native(),
 		);
@@ -490,6 +490,25 @@ mod tests {
 			omp_vfs::Fs::native(),
 		);
 		assert_eq!(run(invocation).await, 0);
+	}
+
+	/// Contract: a non-UTF-8 operand reaches the utility's filesystem byte for
+	/// byte: `mkdir` creates the name the command line carried, not its
+	/// lossy `U+FFFD` replacement.
+	#[cfg(all(unix, feature = "util.mkdir"))]
+	#[tokio::test]
+	async fn non_utf8_operands_keep_their_bytes() {
+		use std::os::unix::ffi::OsStringExt as _;
+
+		let dir = tempfile::tempdir().expect("temp dir");
+		let name = std::ffi::OsString::from_vec(vec![b'n', 0xff]);
+		let invocation = Invocation::new(
+			vec![std::ffi::OsString::from("mkdir"), name.clone()],
+			dir.path().to_path_buf(),
+			omp_vfs::Fs::native(),
+		);
+		assert_eq!(run(invocation).await, 0);
+		assert!(dir.path().join(&name).is_dir(), "{:?} not created", name);
 	}
 
 	#[test]
