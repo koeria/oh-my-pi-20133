@@ -434,6 +434,52 @@ describe("StreamMarkupHealing DeepSeek template-token spellings", () => {
 	});
 });
 
+describe("StreamMarkupHealing Qwen template pattern", () => {
+	const leaked =
+		"<tool_call>\n<function=bash>\n<parameter=command>ls -la</parameter>\n</function=bash>\n</tool_call>";
+
+	it("parses a function/parameter template call, whole or split across chunks", () => {
+		for (const { visible, calls } of healBoth("qwen", leaked)) {
+			expect(visible).toBe("");
+			expect(callArgs(calls)).toEqual([["bash", { command: "ls -la" }]]);
+		}
+	});
+
+	it("strips template markup a model re-emits inside a parameter value", () => {
+		// Regression for can1357/oh-my-pi#22285: Qwen4 closes the parameter early and
+		// re-emits the call; the leaked tags must not be appended to the command.
+		const corrupted =
+			"<tool_call>\n<function=bash>\n<parameter=command>\necho PROBE-COMMENT-TRICK #</parameter>\n" +
+			"<parameter=timeout>15</parameter>\n</function=bash>\n</tool_call>\n</tool_call>\n" +
+			"<tool_call>\n<function=bash>\n<parameter=command>\necho PROBE-COMMENT-TRICK #</parameter>\n" +
+			"<parameter=timeout>15</parameter>\n</function=bash>\n</tool_call>";
+		for (const { visible, calls } of healBoth("qwen", corrupted)) {
+			expect(visible).toBe("");
+			expect(callArgs(calls)).toEqual([
+				["bash", { command: "\necho PROBE-COMMENT-TRICK #", timeout: "15" }],
+			]);
+		}
+	});
+
+	it("preserves text around a complete template call and recovers an unterminated one at flush", () => {
+		const events = new StreamMarkupHealing({ pattern: "qwen" }).feedEvents(`Before\n${leaked}\nAfter`);
+		expect(events.map(event => event.type)).toEqual(["text", "toolCall", "text"]);
+		expect(heal("qwen", "<tool_call>\n<function=bash>\n<parameter=command>ls")).toEqual({
+			visible: "",
+			calls: [["bash", { command: "ls" }]].map(([name, args]) => ({ name, arguments: JSON.stringify(args) })),
+		});
+	});
+
+	it("keeps the element grammar on the same pattern and text visible when no markup leaks", () => {
+		const element = '<tool_calls>\n<read path="/etc/hostname" />\n</tool_calls>';
+		for (const { visible, calls } of healBoth("qwen", element)) {
+			expect(visible).toBe("");
+			expect(callArgs(calls)).toEqual([["read", { path: "/etc/hostname" }]]);
+		}
+		expect(heal("qwen", "plain prose, no markup").visible).toBe("plain prose, no markup");
+	});
+});
+
 describe("StreamMarkupHealing Qwen XML pattern", () => {
 	const leaked = '<tool_calls>\n<read path="/etc/hostname" />\n</tool_calls>';
 

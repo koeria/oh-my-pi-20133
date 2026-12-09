@@ -661,6 +661,10 @@ function detectStreamMarkupHealing(
 	const isKimiK2 = facts.is("kimi") && facts.identity.family?.startsWith("k2") === true;
 	if (provider === "moonshot" || isKimiK2) return "kimi";
 	if (facts.is("deepseek")) return "dsml";
+	// Qwen chat templates leak `<tool_call><function=...>` XML into the text
+	// channel on hosts that do not own tool calls (local backends, gateways);
+	// official endpoints return structured calls, so they keep the generic healer.
+	if (facts.is("qwen") && !endpoint.official) return "qwen";
 	if (endpoint.official) return undefined;
 	return "thinking";
 }

@@ -8,6 +8,7 @@
  */
 
 import { createInbandScanner } from "../dialect/factory";
+import { QwenTemplateInbandScanner } from "../dialect/qwen-template";
 import { QwenXmlInbandScanner } from "../dialect/qwen-xml";
 import { ThinkingInbandScanner } from "../dialect/thinking";
 import type { InbandScanEvent, InbandScanner } from "../dialect/types";
@@ -37,7 +38,7 @@ export function createToolCallHealingScanner(pattern: StreamMarkupHealingPattern
 		case "dsml":
 			return createInbandScanner("xml", { xmlTagset: "dsml" });
 		case "qwen":
-			return new QwenXmlInbandScanner();
+			return new QwenTemplateInbandScanner();
 		case "thinking":
 			return undefined;
 	}
@@ -168,7 +169,7 @@ export class StreamMarkupHealing {
 			return;
 		}
 		if (this.#pattern === "qwen") {
-			this.#sectionTerminated = text.includes("</tool_calls>");
+			this.#sectionTerminated = text.includes("</tool_calls>") || text.includes("</tool_call>");
 			return;
 		}
 		this.#sectionTerminated =
@@ -236,5 +237,6 @@ export function generateHealedToolCallId(): string {
 export function getStreamMarkupHealingPattern(model: Model<"ollama-chat">): StreamMarkupHealingPattern {
 	if (model.identity.class === "kimi") return "kimi";
 	if (model.identity.class === "deepseek") return "dsml";
+	if (model.identity.class === "qwen") return "qwen";
 	return "thinking";
 }
